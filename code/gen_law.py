@@ -31,7 +31,14 @@ def build_law(mi) -> dict:
         if d in offsets:
             lratio = lratio + offsets[d]                         # each allele's own ratio
         if d in rates:
-            rate = np.minimum(rate * rates[d], 0.99)             # each allele's own emission rate (as the generator)
+            # each allele's own emission rate, applied EXACTLY as make_insilico does: a LOGIT offset, not a factor.
+            # ALLELE_RATE stopped being a multiplier when calibrate_allele_stut.py moved to the odds scale (the factor
+            # form was clipped at 0.99 and lost its whole >1 side). Multiplying it in here sent every bin whose offset
+            # is 0 - the default, so 80-87% of the n-1 and n+1 targets - to rate 0, i.e. log(1e-6), so the law this
+            # file hands the decode expected essentially no stutter anywhere.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r0 = np.clip(rate, 1e-6, 1.0 - 1e-6)             # NaN (no table row) stays NaN, as before
+                rate = 1.0 / (1.0 + np.exp(-(np.log(r0 / (1.0 - r0)) + rates[d])))
         law[d] = lratio + np.log(np.maximum(rate, 1e-6))         # log(rate x ratio): the expected stutter share
     keys = np.array([(int(mi.BIN_LOCUS[j]), int(round(float(mi.BIN_ALLELE[j]) * 10))) for j in range(mi.N_FLAT)])
     return {"offs": offs, "law": law, "pres": presence_curve(mi, STAND_THR), "target": {d: np.asarray(mi._OFF_TARGET[d]) for d in offs},
