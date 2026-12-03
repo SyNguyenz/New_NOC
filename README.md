@@ -58,56 +58,61 @@ layout and repeat lengths come from `code/kit.py`, the number of loci from the d
 
 | component | choice |
 |---|---|
-| encoder | ISAB++ (SetNorm), `nc_attn = mab0` (SigmoidMABpp / MABpp) |
-| token embed | periodic PLR (`sigma=0.3`), 8-field tokens |
-| pre-encoder | set_of_set (private/shared split) + feas_filter (drop 0-carrier peaks) |
-| decoder | AdaptiveSlot: CoSA genotype init → GSANet attribution refine → MESH Sinkhorn-OT loop → AdaSlot gate |
-| count | the AdaSlot gate: k = round(Σ gate), corrected by the decode layer |
-| aux (train only) | per-peak attribution (generator's true split where known), Kendall-weighted |
+| token | 8 fields per peak; marker embedding (16), each other field one linear + ReLU (8), projected to 128. The 5 relation fields are computed over the peaks that at least one panel donor carries, zero elsewhere (`code/features/enrich.py`) |
+| encoder | 2 induced set attention blocks (ISAB; Lee et al., 2019), 4 heads, 32 inducing points, over all peaks |
+| attribution head | per peak: share of the 45 panel donors and background |
+| decoder | one learned slot per panel donor; one attribution-weighted, gated pass (no slot-attention rounds); LayerNorm + linear gives the donor logit |
+| count | k = round(Σ p_c), clipped to 1..5, then the decode layer |
+| parameters | 839,856 trained |
 
-Objective (closed set only; the open split is never trained on): `ASL(γ_neg=4)` on `logits_cls` + `0.05·SmoothL1(Σgate, NOC)`
-+ `Kendall(attr CE)`; `mask_peaks=0.15` on shared peaks. Selection = macro-over-NOC oracle Recall@k on val
-(real NOC1 val + 15% of the in-silico combos, held out); no early stopping.
+Objective (closed set only; the open split is never trained on): binary cross-entropy on the 45 donor logits plus per-peak
+attribution cross-entropy, equal weight; no count term. 15% of shared peaks are dropped in training, private peaks never.
+AdamW 6e-4, weight decay 1e-4, batch 256, 150 epochs, learning rate halved on a plateau. Selection = macro-over-NOC oracle
+Recall@k on val (real NOC1 val + 15% of the in-silico combos, held out); no early stopping.
 
-## Decode (`code/decode_layer.py`) — every parameter chosen on val
+## Decode (`code/decode_layer.py`) — no trained weights, every parameter chosen on val
 
-1. **Penalty + bonus on the gate**, over all donors:
-   - penalty: `u_c` = largest single-peak share of the positive contributions to c's gate (gradient × input);
-     if `u_c ≥ u_min`, that peak anchors c's level and `p_c` = how plausible c's other alleles are next to the
-     majors; `logit_c -= a · u_c · (1 − p_c)`.
-   - bonus: `f2_c` = c's proportion in a joint fit with the majors relative to the weakest (filter `f2 ≥ f2_min`),
-     `f1_c` = allele coverage beyond the sample's background, `f3_c` = relative gate;
-     `logit_c += b · max(f1_c, .05) · f2_c · f3_c`.
-   - k = round(Σ corrected gate).
-2. **Order**: set-conditional greedy on the phi-reranked logits (`code/phi_rerank.py`), each pick scored by what it
-   newly explains (height over the profile median, per allele).
-3. **Drop**: the k-th pick is dropped when it explains ≤ t.
-4. **Open score** (a donor outside the panel?): attr background share, off-panel height, height the decoded set leaves
-   unexplained, gate total, 6th gate, weakness of the k-th gate; each standardised on val, summed one-sided
-   (excess in the open direction only), flagged above the 95th percentile of val. Pooled over NOC.
+Steps, with p_c the network's donor probability:
 
-The eval prints COUNT (sum-of-gates and decoded k), ID (at the true k and at the decoded k) and OPEN SET reports,
+- **D1 penalty:** if one peak holds a large share (`u_c ≥ u_min`) of the positive contributions to donor c's logit
+  (gradient × input), that peak anchors c's level; `logit_c -= a · u_c · (1 − π_c)`, π_c = how plausible c's other
+  alleles are next to the majors (donors with p > 0.5).
+- **D2 support:** `logit_c += b · max(f1_c, .05) · f2_c · f3_c` where `f2_c ≥ f2_min`; f1 = allele coverage beyond the
+  sample's background, f2 = c's proportion in a joint fit with the majors relative to the weakest major, f3 = relative p.
+- Count k = round(Σ corrected p). Donors are ordered by a set-conditional greedy (score + 1.5 × newly explained height).
+- **D3 drop:** the k-th donor is dropped when the height it newly explains is ≤ t.
+- **Open score** (a donor outside the panel?): six panel-fit features (attribution background share, off-panel height,
+  height left unexplained by the decoded set, Σp, 6th largest p, weakness of the k-th p), standardised on val, summed
+  one-sided, flagged above the 95th percentile of val.
+
+`decode_layer.py` can also rerank the order with an EM mixture-proportion estimate (`code/phi_rerank.py`, weight
+`alpha` chosen on val). **The figures below are with that rerank off (`alpha = 0`)**, except the exact-set rows by NOC,
+which include it (it moves the overall exact-set rate by 0.002 on average).
+
+The eval prints COUNT (sum of p and decoded k), ID (at the true k and at the decoded k) and OPEN SET reports,
 each with per-class precision / recall / F1 and macro / micro averages.
 
-## Results (10 folds, mean ± SD)
+## Results
 
-GlobalFiler (3500, 29 cycles). 10 donor-disjoint folds, each holding out 5 of the 50 donors; trained on
-in-silico mixtures and real single-source profiles only; tested on every real profile (25,154 in total,
-14,093 of them mixtures).
+GlobalFiler (3500, 29 cycles). 10 folds, each holding out 5 of the 50 donors; trained on in-silico mixtures and real
+single-source profiles only; no test donor combination in training; tested on every real profile (25,154 in total,
+14,093 of them mixtures). Mean ± SD over folds.
 
-| task | metric | result |
+| task | metric | result (10 folds) |
 |---|---|---|
-| Count (NOC) | macro F1, NOC1–5 | 0.9403 ± 0.0101 |
-| | accuracy | 0.9603 ± 0.0083 |
-| Identification | macro F1 over donors, mixtures | 0.9838 ± 0.0028 |
-| | exact donor set, macro NOC2–5 | 0.9042 ± 0.0145 |
-| | exact donor set at the decoded k (all NOC) | 0.9487 ± 0.0098 |
-| | exact donor set at the true k (all NOC) | 0.9777 ± 0.0050 |
-| Open set | AUROC | 0.8811 ± 0.0295 |
-| | open samples flagged / closed samples flagged | 0.627 ± 0.091 / 0.095 ± 0.010 |
+| Count (NOC) | macro F1, NOC1–5 | 0.950 ± 0.009 |
+| Identification | exact donor set at the decoded k (all NOC) | 0.953 ± 0.009 |
+| | macro F1 over donors, NOC2–5 | 0.911 ± 0.010 |
+| Open set | AUROC | 0.927 ± 0.020 |
+
+By number of contributors (9 folds: 0 and 2–9; the per-class output of fold 1 was not kept):
 
 | | NOC1 | NOC2 | NOC3 | NOC4 | NOC5 |
 |---|---|---|---|---|---|
-| count F1 | 0.9973 ± 0.0008 | 0.9649 ± 0.0053 | 0.9318 ± 0.0178 | 0.9078 ± 0.0264 | 0.9000 ± 0.0267 |
-| exact donor set, decoded k | 0.9932 ± 0.0012 | 0.9408 ± 0.0101 | 0.9355 ± 0.0248 | 0.9450 ± 0.0175 | 0.7954 ± 0.0470 |
-| exact donor set, true k | 0.9949 ± 0.0010 | 0.9955 ± 0.0036 | 0.9851 ± 0.0072 | 0.9727 ± 0.0120 | 0.8675 ± 0.0231 |
+| count F1 | 0.996 ± 0.002 | 0.971 ± 0.005 | 0.953 ± 0.009 | 0.923 ± 0.022 | 0.912 ± 0.031 |
+| exact donor set, decoded k | 0.992 ± 0.002 | 0.957 ± 0.011 | 0.957 ± 0.012 | 0.945 ± 0.017 | 0.809 ± 0.055 |
+| exact donor set, true k | 0.997 ± 0.000 | 0.996 ± 0.003 | 0.988 ± 0.006 | 0.973 ± 0.012 | 0.855 ± 0.025 |
+
+**Decoded k** is the number of contributors the model estimates itself: this is the result in use.
+**True k** assumes the number of contributors is known beforehand; casework does not supply it, so that row is only an
+upper reference for identification, not an achievable result.

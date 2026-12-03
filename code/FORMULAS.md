@@ -1,430 +1,204 @@
-# Công thức toán học trong `inc22_clean` — giải thích chi tiết
+# Công thức của mô hình cuối (`nf`)
 
-Tài liệu này liệt kê **mọi công thức** dùng trong model `SetTransformerMixture`
-(`inc22_fixed_aslot`), trong hàm mất mát (loss) và trong bước decode. Mỗi mục gồm:
-**công thức → ý nghĩa → vị trí trong code**.
+Tài liệu này tả đúng đường chạy trong `models/set_transformer.py`, `train_set_transformer.py`, `features/enrich.py`,
+`decode_layer.py`, `gen_law.py` và `phi_rerank.py`.
 
-Quy ước ký hiệu:
+## 0. Ký hiệu
 
-| Ký hiệu | Ý nghĩa |
+| ký hiệu | nghĩa |
 |---|---|
-| $B$ | batch size |
-| $N$ | số peak (token) tối đa trong 1 mẫu |
-| $d$ | `d_model` = 128 |
-| $K$ | số donor-slot của panel = `n_classes` = 45 |
-| $M$ | số inducing point của ISAB = 32 |
-| $\sigma(\cdot)$ | hàm sigmoid logistic |
-| $\odot$ | nhân theo phần tử (element-wise) |
-| $\mathbf 1[\cdot]$ | hàm chỉ thị (indicator) |
+| $N$ | số đỉnh của một profile ($\le 224$) |
+| $K = 45$ | số donor trong danh sách (panel) |
+| $d = 128$ | bề rộng mô hình |
+| $\ell_n,\ \alpha_n,\ h_n$ | marker, nhãn alen, chiều cao (RFU) của đỉnh $n$ |
+| $\mathcal F$ | tập đỉnh mà ít nhất một donor trong panel mang |
+| $\sigma(\cdot)$ | sigmoid |
+| LN | LayerNorm |
 
----
+## A. Token (`features/enrich.py`)
 
-## A. Token embedding (đầu vào)
+Mỗi đỉnh có 8 trường: $\ell_n$, $\alpha_n$, $\log(1+h_n)$ và 5 trường quan hệ. Với $\mathcal F_\ell$ là các đỉnh của
+$\mathcal F$ tại marker $\ell$:
 
-### A.1 Periodic PLR embedding (Gorishniy 2022)
-
-Mỗi đặc trưng số $x_j$ (đã chuẩn hoá) được nhúng bằng một bộ tần số học được rồi qua Linear riêng:
-
-$$
-\mathrm{per}(x_j) = \big[\sin(2\pi\, c_{j,1} x_j),\dots,\sin(2\pi\, c_{j,F} x_j),\;
-\cos(2\pi\, c_{j,1} x_j),\dots,\cos(2\pi\, c_{j,F} x_j)\big]
-$$
-
-$$
-e_j = \mathrm{ReLU}\!\big(W_j\,\mathrm{per}(x_j) + b_j\big), \qquad
-c_{j,k}\sim\mathcal N(0,\sigma^2),\;\sigma=0.3,\;F=8
-$$
-
-- **Ý nghĩa:** đưa 1 scalar thành vector chu kỳ (Fourier features) → mạng phân biệt được các giá trị gần nhau, tránh "nút cổ chai" khi nhồi scalar thô vào một Linear chung. Tần số $c_{j,k}$ là tham số học được.
-- **Code:** `PeriodicNumEmbedding.forward` — `models/set_transformer.py`.
-
-### A.2 Chuẩn hoá đặc trưng (z-score theo tập train)
-
-$$
-\tilde x_j = \frac{x_j - \mu_j}{\sigma_j + 10^{-6}}
-$$
-
-với $\mu_j,\sigma_j$ tính từ các peak hợp lệ của tập train (`feat_mean`, `feat_std`). Code: `models/set_transformer.py`.
-
-### A.3 Phép chiếu token
-
-$$
-x = W_{\text{in}}\,\big[\,\mathrm{Emb}_{\text{locus}}(\ell)\;\Vert\;e_{1:7}\,\big]\in\mathbb R^{d},
-\qquad x \leftarrow x\odot \mathrm{mask}
-$$
-
-Nối embedding locus (16 chiều) với 7×8 = 56 chiều numeric → Linear → $d=128$. Code: `models/set_transformer.py`.
-
-### A.4 `feas_filter` (lọc peak không khả thi)
-
-$$
-\text{feas}_p = \Big[\textstyle\sum_{c} \mathrm{owner\_lut}[\ell_p, b_p, c] > 0\Big],\qquad
-b_p = \mathrm{round}(10\,a_p) + 30
-$$
-
-- Peak nào **không** nằm trong kiểu gen của bất kỳ donor nào (0-carrier) bị loại khỏi pad_mask trước encoder. $a_p$ = allele, $b_p$ = chỉ số bin allele.
-- Code: `models/set_transformer.py`.
-
----
-
-## B. SetNorm (Zhang 2022)
-
-Chuẩn hoá toàn bộ tập bằng **một** trung bình/phương sai vô hướng trên *tất cả* phần tử × đặc trưng hợp lệ, rồi affine theo từng chiều:
-
-$$
-\mu=\frac{1}{|V|\,d}\sum_{p\in V}\sum_{k=1}^{d} x_{p,k},\qquad
-\mathrm{var}=\frac{1}{|V|\,d}\sum_{p\in V}\sum_{k=1}^{d}(x_{p,k}-\mu)^2
-$$
-
 $$
-\mathrm{SetNorm}(x) = \frac{x-\mu}{\sqrt{\mathrm{var}+\epsilon}}\odot\gamma + \beta
+\mathrm{Hb}_n=\frac{h_n}{\sum_{m\in\mathcal F_{\ell_n}}h_m},\qquad
+\mathrm{SR}_n=\min\!\Big(\frac{h_n}{h_{\text{allele }\alpha_n+1}},\,3\Big)\ (0 \text{ nếu không có đỉnh đó}),
 $$
 
-- $V$ = tập peak hợp lệ (theo mask). Khác LayerNorm ở chỗ thống kê lấy trên **cả tập**, giữ được thông tin tương quan độ cao giữa các peak.
-- Code: `SetNorm.forward` — `models/set_transformer.py`.
-
----
-
-## C. Khối attention (Set Transformer++)
-
-### C.1 MABpp — Multihead Attention Block, pre-norm, clean residual
-
-$$
-H = X + \mathrm{Attn}\big(\mathrm{SetNorm}(X),\,\mathrm{SetNorm}(Y),\,Y\big)
-$$
-$$
-\mathrm{MABpp}(X,Y) = H + \mathrm{FFN}\big(\mathrm{SetNorm}(H)\big)
-$$
-
-trong đó attention multi-head chuẩn (softmax):
-
-$$
-\mathrm{Attn}(Q,K,V)=\mathrm{softmax}\!\Big(\frac{QK^\top}{\sqrt{d_h}}\Big)V,\qquad d_h=d/\text{heads}
-$$
-
-FFN là `Linear(d→4d) → ReLU → Linear(4d→d)`.
-- **Mask:** key bị che được cộng $-10^4$ trước softmax (BERT-style) để hàng toàn-che hoá đều $1/N$ thay vì NaN.
-- Code: `MABpp.forward` — `models/set_transformer.py`.
-
-### C.2 SigmoidMABpp — attention SIGMOID **không cạnh tranh** (Ramapuram 2024)
-
-Thay softmax bằng sigmoid theo từng phần tử, **không** chuẩn hoá theo hàng:
-
-$$
-A_{ij} = \sigma\!\Big(\frac{q_i\cdot k_j}{\sqrt{d_h}} + b\Big),\qquad
-b = -\log(n_{\text{keys}})
-$$
-
 $$
-\mathrm{out}_i = W_o\sum_j A_{ij}\,v_j,\qquad
-H=X+\mathrm{out},\quad \mathrm{SigmoidMABpp}=H+\mathrm{FFN}(\mathrm{SetNorm}(H))
+\mathrm{rank\_inv}_n=\frac{1}{\text{hạng chiều cao tại marker (1 = cao nhất)}},\qquad
+\mathrm{n}_n=\frac{|\mathcal F_{\ell_n}|}{10},\qquad
+\mathrm{glob}_n=\frac{h_n}{\max_{m\in\mathcal F}h_m}.
 $$
 
-- **Tại sao:** softmax buộc các key "tranh nhau" tổng = 1 → một peak MINOR mờ bị peak MAJOR cao "nuốt". Sigmoid cho mỗi cặp (query, key) một cổng độc lập ⇒ peak minor mờ vẫn được nạp vào inducing point bất kể peak major cao bao nhiêu. Bias $b=-\log(n_{keys})$ giữ tổng kỳ vọng ổn định theo kích thước tập.
-- Code: `SigmoidMABpp.forward` — `models/set_transformer.py`.
+Đỉnh ngoài $\mathcal F$ có cả 5 trường bằng 0. Mọi đỉnh vẫn là một token.
 
-### C.3 ISAB++ — Induced Set Attention Block
+## B. Nhúng token
 
-Với $M=32$ inducing point học được $I$:
+Bảy trường liên tục được chuẩn hoá theo trung bình và độ lệch chuẩn trên tập train: $\tilde x_{nj}$. Mỗi trường qua một
+lớp tuyến tính riêng và ReLU:
 
-$$
-H_{\text{ind}} = \mathrm{SigmoidMABpp}(I, X)\in\mathbb R^{B\times M\times d}\quad(\text{mab0, không cạnh tranh})
 $$
+r_{nj}=\mathrm{ReLU}(w_j\,\tilde x_{nj}+b_j)\in\mathbb R^{8},\qquad
+x_n=W_{\text{in}}\,[\,E_{\ell_n};\,r_{n1};\dots;r_{n7}\,]+b_{\text{in}}\in\mathbb R^{128},
 $$
-\mathrm{ISAB}(X) = \mathrm{MABpp}(X, H_{\text{ind}})\in\mathbb R^{B\times N\times d}\quad(\text{mab1, softmax})
-$$
 
-- Giảm độ phức tạp attention từ $O(N^2)$ xuống $O(NM)$. Bước 1: inducing point "đọc" cả tập bằng sigmoid (giữ minor); bước 2: từng peak đọc lại bản tóm tắt $H_{\text{ind}}$.
-- Code: `ISABpp.forward` — `models/set_transformer.py`.
+$E_\ell\in\mathbb R^{16}$ là nhúng marker. Vị trí đệm (padding) bằng 0.
 
-### C.4 set_of_set (tách private/shared)
+## C. Encoder: 2 khối ISAB (Lee và cs., 2019)
 
-$$
-n^{\text{car}}_p=\textstyle\sum_c \mathrm{owner\_lut}[\ell_p,b_p,c],\quad
-\text{priv}=\{p: n^{\text{car}}_p=1\},\quad \text{shar}=\{p: n^{\text{car}}_p\ne1\}
 $$
+\mathrm{MAB}(X,Y)=\mathrm{LN}\big(H+\mathrm{FF}(H)\big),\qquad H=\mathrm{LN}\big(X+\mathrm{MHA}(X,Y,Y)\big),
 $$
-H = \underbrace{\mathrm{Enc}(X;\ \text{priv})\odot\mathbf 1[\text{priv}]}_{H_{\text{private}}}
-  + \underbrace{\mathrm{Enc}(X;\ \text{shar})\odot\mathbf 1[\text{shar}]}_{H_{\text{shared}}}
-$$
-
-- Peak **private** (chỉ 1 donor mang) và **shared** (≥2 donor, hoặc 0 = lạ) đi qua **cùng** encoder nhưng **riêng** mask, rồi cộng lại (hai tập rời nhau ⇒ chọn lọc sạch). Đây là tín hiệu mạnh để tách minor.
-- Code: `_encode_set` — `models/set_transformer.py`.
-
----
-
-## D. CoSA — khởi tạo slot theo kiểu gen donor
 
-Mỗi donor $c$ có tập allele tham chiếu; mã hoá qua **cùng** `locus_embed`+`input_proj` (các đặc trưng numeric phi-allele đặt = 0), lấy trung bình rồi chiếu:
-
 $$
-g_c = W_{\text{geno}}\left(\frac{\sum_{j} m_{c,j}\,x_{c,j}}{\sum_j m_{c,j}}\right),\qquad
-W_{\text{geno}},b_{\text{geno}}\ \text{khởi tạo} = 0
+\mathrm{ISAB}(X)=\mathrm{MAB}\big(X,\ \mathrm{MAB}(I,X)\big),\qquad I\in\mathbb R^{32\times128}.
 $$
-
-- $g_c$ = "neo" (anchor) cho slot của donor $c$. **Zero-init** ⇒ lúc bắt đầu $g_c=0$ (không thiên lệch), học dần.
-- Code: `_encode_geno` — `models/set_transformer.py`.
-
----
-
-## E. Decoder — AdaptiveSlotDecoder (CoSA → GSANet → MESH → AdaSlot)
 
-Slot ban đầu: $S^{(0)} = \texttt{geno\_slots}$ (mục D).
+MHA có 4 head, dropout 0.1, che các khoá ở vị trí đệm; FF là $128\to512\to128$ với ReLU. Hai khối nối tiếp trên toàn bộ
+đỉnh cho $h_n\in\mathbb R^{128}$. Encoder equivariant theo hoán vị đỉnh.
 
-### E.1 GSANet — tinh chỉnh slot bằng attribution per-peak
+## D. Đầu quy gán (attribution)
 
 $$
-\alpha = \mathrm{softmax}(\texttt{attr\_logits})[\,:K\,]\ \odot\ \mathbf 1[\text{valid}]
-\quad(\text{bỏ cột background})
+a_n=W_a\,\mathrm{Dropout}(h_n)+b_a\in\mathbb R^{K+1},\qquad A_n=\mathrm{softmax}(a_n).
 $$
-$$
-\mathrm{agg} = W_{\text{proj}}\big(\alpha^\top H\big)\in\mathbb R^{B\times K\times d}
-$$
-$$
-g = \sigma\!\big(W_{\text{gate}}\,\mathrm{agg}\big),\qquad
-S \leftarrow S + g\odot \mathrm{agg}
-$$
-
-- $\alpha_{p,c}$ = trọng số peak $p$ thuộc donor $c$ (từ head attribution). $\alpha^\top H$ gom các peak có trọng số về từng slot; cổng $g$ kiểm soát lượng thông tin thêm vào slot.
-- Code: bước 2 trong `AdaptiveSlotDecoder.forward` — `models/set_transformer.py`.
 
-### E.2 MESH — slot-attention bằng Sinkhorn-OT (lặp 3 lần)
+Cột thứ $K+1$ là nền.
 
-Mỗi vòng lặp $t=1..3$:
-
-**(i) Affinity peak↔slot:**
-$$
-Q = W_q\,\mathrm{LN}(S),\quad K_h=W_k H,\quad V_h=W_v H,\qquad
-\text{aff} = \frac{Q K_h^\top}{\sqrt d}\in\mathbb R^{B\times K\times N}
-$$
+## E. Decoder: một slot cho mỗi donor, một lượt
 
-**(ii) Sinkhorn log-domain** (chuẩn hoá hai phía → ma trận xấp xỉ song ngẫu nhiên, lặp 5 lần):
-$$
-L \leftarrow \frac{\text{aff}}{\varepsilon},\quad \varepsilon=0.05
-$$
-$$
-\text{lặp 5×:}\quad
-L \leftarrow L - \operatorname*{logsumexp}_{K}(L)\ \ (\text{chuẩn theo slot}),\qquad
-L \leftarrow L - \operatorname*{logsumexp}_{N}(L)\ \ (\text{chuẩn theo peak})
-$$
-$$
-A = \exp(L)\in[0,1]^{B\times K\times N}
-$$
+Slot khởi tạo $s^0_c\in\mathbb R^{128}$ là tham số học được, chung cho mọi profile. Bỏ cột nền, rồi với mỗi donor $c$:
 
-**(iii) Cập nhật slot bằng GRU + FFN:**
 $$
-U = A\,V_h,\qquad
-S \leftarrow \mathrm{GRUCell}(U,\,S),\qquad
-S \leftarrow S + \mathrm{FFN}(\mathrm{LN}(S))
+m_c=W_m\Big(\sum_{n}A_{nc}\,h_n\Big)+b_m,\qquad
+\gamma_c=\sigma\big(w_g^\top m_c+b_g\big),\qquad
+s_c=s^0_c+\gamma_c\,m_c .
 $$
-
-- **Tại sao Sinkhorn (OT):** slot-attention thường softmax theo slot → một peak shared bị một slot "giành hết" (explaining-away). Chuẩn hoá **hai phía** buộc mỗi peak shared chia tỷ lệ cho nhiều slot ⇒ chống giành-hết, phù hợp peak dùng chung giữa nhiều donor. $\varepsilon$ nhỏ ⇒ gần phép gán cứng; $\varepsilon$ lớn ⇒ mềm hơn.
-- Code: `sinkhorn_log` — `models/set_transformer.py`; vòng lặp — `models/set_transformer.py`.
 
-### E.3 AdaSlot — cổng tồn tại slot (Gumbel-Sigmoid / Binary Concrete)
+Không có vòng slot attention. Đầu ra:
 
 $$
-\text{gate\_logit} = W_{\text{gate}}\,S\in\mathbb R^{B\times K}
+z_c=w^\top\mathrm{LN}(s_c)+b,\qquad p_c=\sigma(z_c),\qquad
+\hat k=\mathrm{clip}\Big(\mathrm{round}\sum_c p_c,\ 1,\ 5\Big).
 $$
 
-**Khi train** (nhiễu Logistic = hiệu hai Gumbel — relaxation của Bernoulli):
-$$
-u\sim\mathcal U(0,1),\qquad
-L_{\text{noise}} = \log u - \log(1-u),\qquad
-\text{gate} = \sigma\!\Big(\frac{\text{gate\_logit}+L_{\text{noise}}}{\tau}\Big),\ \tau=1
-$$
-
-**Khi eval** (bỏ nhiễu):
-$$
-\text{gate} = \sigma(\text{gate\_logit})
-$$
+Số tham số được train: **839,856**.
 
-- Cổng $\in(0,1)$ cho biết slot/donor đó "có tồn tại" trong hỗn hợp không. Nhiễu **Logistic** (không phải một Gumbel đơn) là relaxation đúng của biến Bernoulli — xem ghi nhớ *Gumbel-Sigmoid / Binary Concrete*.
-- Code: bước 4 — `models/set_transformer.py`.
+## F. Huấn luyện
 
-### E.4 Logit phân loại
+### F.1 Hàm mất mát
 
 $$
-\boxed{\ \text{logits\_cls} = \underbrace{\mathrm{cls\_head}(S)}_{\text{nội dung}} \;+\; \underbrace{\text{gate\_logit}}_{\text{tồn tại}}\ }
+\mathcal L=\mathcal L_{\text{BCE}}+\mathcal L_{\text{attr}} .
 $$
-
-- Cộng trong **không gian logit** = tích hai xác suất (content × existence). `cls_head` = `LayerNorm → Linear(d→1)`.
-- Code: `models/set_transformer.py`.
-
----
 
-## F. Open set
-
-Không có head reject: open score tính sau decode từ các đặc trưng khớp-panel (xem `decode_layer.py`, bước 4).
-
-## G. Loss
-
-### G.1 Asymmetric Loss — ASL (Ben-Baruch 2020) cho `logits_cls`
-
-Với $p=\sigma(\text{logit})$, nhãn $y\in\{0,1\}$, clip $m=0.05$:
-
-$$
-p_{-} = \min(1-p+m,\ 1)\quad(\text{probability shifting cho âm})
 $$
+\mathcal L_{\text{BCE}}=\text{trung bình trên batch và }K\text{ của }\ -\big[y_c\log p_c+(1-y_c)\log(1-p_c)\big],
 $$
-\mathcal L_{\text{ASL}} = -\Big[\,y\,(1-p)^{\gamma_+}\log p \;+\; (1-y)\,p_{-}^{\,\gamma_-}\log p_{-}\,\Big]
-$$
-
-với $\gamma_+=0,\ \gamma_-=4$.
 
-- **Ý nghĩa:** $(1-p_t)^\gamma$ là trọng số focal; $\gamma_-=4$ **hạ mạnh** các negative dễ (rất nhiều donor "vắng mặt"), tập trung vào positive khó. `clip` bỏ qua negative quá dễ. Giải bài toán mất cân bằng (45 lớp, chỉ vài lớp dương).
-- Code: `AsymmetricLoss` — `train_set_transformer.py`.
-
-### G.2 Đếm NOC — tổng gate (tier B)
-
-Số slot AdaSlot đang sống **chính là** số người:
-
 $$
-\mathcal L_{\text{gate}} = \mathrm{SmoothL1}\Big(\textstyle\sum_c g_c,\ \mathrm{NOC}\Big)
+\mathcal L_{\text{attr}}=\frac{1}{\#\text{đỉnh}}\sum_{n}\Big(-\sum_{j=1}^{K+1}q_{nj}\log A_{nj}\Big).
 $$
 
-- $g$ **không** detach: số hạng này đi qua `gate_logit` vào encoder.
+Nhãn mềm $q_n$:
+- hỗn hợp in-silico có phần chia thật: $q_{nc}$ = phần chiều cao của đỉnh do donor $c$ tạo ra, phần còn lại vào nền;
+- trường hợp khác: $q_{nc}\propto\varphi_c\cdot\mathrm{CN}_c(\ell_n,\alpha_n)$ ($\varphi_c$ tỉ lệ góp, CN số bản sao alen);
+- không người góp nào mang alen đó: toàn bộ vào nền.
 
-### G.3 (đã bỏ) Reject BCE — mô hình chỉ train trên closed set
-
-### G.4 soft_attr_label CE — nhãn mềm kiểu EuroForMix ($\phi\cdot CN$)
-
-Với mỗi peak $p$, xác suất nó thuộc donor $c$ tỷ lệ với $\phi_c$ × số bản sao allele $CN_{c}$:
-
-$$
-\tilde y_{p,c} = \frac{\phi_c\, CN_{\ell_p,b_p,c}}{\sum_{c'}\phi_{c'}\,CN_{\ell_p,b_p,c'}}\quad(\text{nếu khả thi}),\qquad
-\tilde y_{p,\text{bg}} = \mathbf 1[\text{không donor nào mang}]
-$$
-$$
-\mathcal L_{\text{attr}} = -\frac{1}{|V|}\sum_{p\in V}\sum_{c}\tilde y_{p,c}\,\log \mathrm{softmax}(\text{logits\_attr}_p)_c
-$$
+Không có số hạng đếm, không có trọng số bất định.
 
-- $CN=2$ nếu đồng hợp (homozygous), $1$ nếu dị hợp. Đây là nhãn "đặc quyền" (chỉ có với dữ liệu in-silico) gắn mỗi peak với donor — gần với mô hình EuroForMix (chia chiều cao theo $\phi\cdot CN$). Xem ghi nhớ *EuroForMix continuous model*.
-- Code: `train_set_transformer.py`.
+### F.2 Che đỉnh
 
-### G.5 Kendall — trọng số bất định đồng phương sai (Kendall 2018)
+Đỉnh "private" là đỉnh đúng một donor trong panel mang. Các đỉnh còn lại bị bỏ ngẫu nhiên với xác suất 0.15; đỉnh private
+không bao giờ bị bỏ. Nếu còn dưới 8 đỉnh thì giữ nguyên profile.
 
-Loss phụ được cân bằng tự động bằng tham số $\log\text{var}$ học được:
+### F.3 Tối ưu và chọn checkpoint
 
-$$
-\mathcal L_{\text{aux}} =
-e^{-s_{\text{attr}}}\,\mathcal L_{\text{attr}} + s_{\text{attr}},\qquad s=\log\sigma^2
-$$
+AdamW, learning rate $6\times10^{-4}$, weight decay $10^{-4}$, batch 256, 150 epoch, clip gradient norm 1.
+Learning rate giảm một nửa khi điểm chọn không tăng sau 5 epoch (tối thiểu $10^{-6}$).
 
-- $e^{-s}=1/\sigma^2$ là trọng số (nhiệm vụ nhiễu nhiều → $\sigma^2$ lớn → trọng số nhỏ); $+s$ là số hạng phạt chống $\sigma^2\to\infty$. Không cần dò tay trọng số.
-- Code: `train_set_transformer.py`.
+Điểm chọn trên validation: với $k$ thật, lấy $k$ donor có $p_c$ cao nhất, tính recall từng mẫu, trung bình theo từng NoC
+rồi trung bình trên các NoC. (Nếu sau epoch 30 mô hình sụp thì dừng.)
 
-### G.6 Tổng loss
+## G. Decode layer (`decode_layer.py`)
 
-$$
-\boxed{\ \mathcal L = \mathcal L_{\text{ASL}}
-+ 0.05\,\mathcal L_{\text{gate}}
-+ \mathcal L_{\text{aux}}\ }
-$$
+Không có trọng số huấn luyện. Mọi tham số chọn trên validation. $\lambda_c=\mathrm{logit}(p_c)$.
 
-### G.7 mask_peaks (augmentation)
+### G.1 D1: phạt
 
-Mỗi epoch, bỏ ngẫu nhiên ~15% peak **shared** (giữ peak private của minor), miễn còn ≥ 8 peak:
+Đóng góp của đỉnh $t$ vào donor $c$: $g_{ct}=\partial z_c/\partial w_t$, với $w_t=1$ nhân vào đầu ra của lớp chiếu vào.
 
 $$
-\text{drop}_p \sim \mathrm{Bernoulli}(0.15)\ \wedge\ \text{valid}_p\ \wedge\ (n^{\text{car}}_p\ne1)
+u_c=\frac{\max_t g_{ct}^+}{\sum_t g_{ct}^+},\qquad t^*=\arg\max_t g_{ct}^+ .
 $$
-
-- Tăng độ bền; **không** bao giờ bỏ peak đơn-carrier của minor (giữ NOC định danh được). Code: `train_set_transformer.py`.
 
----
+Khi $u_c\ge u_{\min}$, đỉnh $t^*$ là neo. Nếu neo không phải alen của $c$ thì $\pi_c=0$. Ngược lại, trừ các "major"
+($p>0.5$) và stutter của chúng khỏi profile, suy mức của $c$ từ neo, rồi
 
-## H. Decode (suy luận)
-
-### H.1 Khử chập $\phi$ bằng EM (uniform-compat) — `deconv_phi`
-
-Cho mỗi mẫu, với các peak khớp một allele-key có carrier, độ cao quan sát:
-
 $$
-h_p = \mathrm{expm1}(\text{log-RFU}_p) = e^{\text{logRFU}_p}-1
+\pi_c=1-\frac{\sum_{r}P_{\text{pres}}(r)\,\mathbf 1[\text{alen }r\text{ vắng}]}{\sum_r P_{\text{pres}}(r)}
 $$
 
-Ma trận tương thích (uniform giữa các carrier, có "thùng" background):
-$$
-S_{p,c} = \begin{cases}0 & c \text{ mang allele của }p\\ -2 & c=\text{bg}\\ -\infty & \text{ngược lại}\end{cases}
-$$
+trên các alen còn lại $r$ của $c$; $P_{\text{pres}}$ là đường cong có mặt theo chiều cao kỳ vọng, khớp logistic trên
+profile đơn nguồn. Một alen "đứng" khi cao hơn 10 RFU.
 
-Lặp EM tới hội tụ ($\max|\Delta\phi| < 10^{-3}$, tối đa 500 vòng):
-$$
-\textbf{E: }\ A_{p,c} = \mathrm{softmax}_c\big(S_{p,c} + \log\phi_c\big)\quad(\text{trách nhiệm của peak }p)
 $$
+\lambda_c\leftarrow\lambda_c-a\,u_c\,(1-\pi_c)\,\mathbf 1[u_c\ge u_{\min}].
 $$
-\textbf{M: }\ w_c = \sum_p A_{p,c}\,h_p,\quad
-\phi \leftarrow \frac{[\,w_1,\dots,w_C,\ w_{\text{bg}}\,]}{\sum_c w_c + w_{\text{bg}}}
-$$
-
-- **Ý nghĩa:** chia cạnh tranh chiều cao peak cho các donor mang allele đó → ước lượng tỷ lệ hỗn hợp (Mx) kiểu EuroForMix (Bleka 2016). **Hoàn toàn không dùng trọng số model** ⇒ tín hiệu độc lập (điều kiện cần cho LOP ở H.2).
-- Code: `phi_rerank.deconv_phi` — `phi_rerank.py`.
 
-### H.2 Rerank — Logarithmic Opinion Pool / Product-of-Experts
+### G.2 D2: thưởng
 
-Với mỗi mẫu (chuẩn z-score theo hàng $z(\cdot)$):
+- $\mathrm{cov}_c$: tỉ lệ alen của $c$ đang đứng; $q$: trung vị cov của các donor không phải major;
+  $f^{(1)}_c=\mathrm{clip}\big((\mathrm{cov}_c-q)/(1-q),0,1\big)$.
+- $f^{(2)}_c$: tỉ lệ góp của $c$ trong fit NNLS chung với các major (theo phần chiều cao mỗi marker, đã trừ stutter), chia
+  cho major nhỏ nhất, cắt về $[0,1]$.
+- $f^{(3)}_c=p_c/\max p$, lấy max trên các donor có $f^{(2)}\ge f_{2,\min}$.
 
 $$
-\boxed{\ \text{score}_c = z(\text{logit}_c) + \alpha\, z\big(\log(\phi_c+10^{-6})\big)\ }
+\lambda_c\leftarrow\lambda_c+b\,\max(f^{(1)}_c,0.05)\,f^{(2)}_c\,f^{(3)}_c\,\mathbf 1[f^{(2)}_c\ge f_{2,\min}],\qquad
+\hat k_0=\mathrm{clip}\Big(\mathrm{round}\sum_c\sigma(\lambda_c),1,5\Big).
 $$
 
-- **Lý thuyết:** dưới Bayes + **độc lập**, kết hợp 2 chuyên gia = cộng log-xác suất = cộng logit (Genest & Zidek 1986; Hinton 2002). $\alpha$ dò trên val (ID của top-true-$k$ trên mixture). Chỉ đổi **thứ hạng**; **không** đổi việc đếm $k$.
-- Code: `phi_rerank.rerank_scores`; dò $\alpha$: `decode_layer.tune_alpha`.
+### G.3 Thứ tự donor và D3: bỏ
 
-### H.3 Phạt + thưởng trên gate (đếm NOC)
+Chọn tham lam tối đa 6 donor. Lượt đầu theo điểm xếp hạng $R_c$; các lượt sau theo $R_c+1.5\,\mathrm{gain}_c$, với
+$\mathrm{gain}_c$ = tổng chiều cao (chia trung vị của profile) của các alen $c$ giải thích thêm, chia số alen của $c$.
 
-Với logit gate $\ell_c=\mathrm{logit}(g_c)$ của mọi donor $c$:
-
-$$
-u_c=\frac{\max_t\,[\partial \ell_c/\partial w_t]_+}{\sum_t[\partial \ell_c/\partial w_t]_+}\qquad(w_t\equiv 1:\ \text{trọng số nhân vào embedding của peak }t)
-$$
-
-- **Phạt** (xét nếu $u_c\ge u_{\min}$): peak đạt max là neo; từ neo suy mức của $c$, trên phần dư sau khi trừ các major (gate $>.5$) tính $p_c$ = 1 − tỷ lệ allele của $c$ lẽ ra phải đứng (theo đường cong có mặt) mà thiếu; neo không phải allele của $c$ thì $p_c=0$.
-- **Thưởng**: $f2_c$ = tỷ lệ $\phi$ của $c$ trong fit chung với các major (NNLS theo tỷ phần mỗi locus, đã trừ stutter) chia cho major yếu nhất (lọc chính $f2_c\ge f2_{\min}$); $f1_c$ = độ phủ allele vượt nền của mẫu; $f3_c$ = gate tương đối.
-
 $$
-\ell'_c=\ell_c-a\,u_c(1-p_c)\,\mathbf 1[u_c\ge u_{\min}]+b\,\max(f1_c,.05)\,f2_c\,f3_c\,\mathbf 1[f2_c\ge f2_{\min}],\qquad
-\hat k=\mathrm{clip}\big(\mathrm{round}\textstyle\sum_c\sigma(\ell'_c),1,5\big)
+R_c=z(z_c)+\alpha\,z(\log\varphi^{\text{EM}}_c),
 $$
 
-- Code: `decode_layer.model_outputs`, `coefficients`, `corrected_gates`.
+$z(\cdot)$ là chuẩn hoá z trong một profile, $\varphi^{\text{EM}}$ là tỉ lệ góp ước lượng bằng EM trên chiều cao và kiểu
+gen (`phi_rerank.py`), không dùng mạng.
 
-### H.4 Thứ tự greedy và luật bỏ
+D3: nếu $\hat k_0\ge2$ và gain của donor thứ $\hat k_0$ không quá $t$ thì $\hat k=\hat k_0-1$, ngược lại $\hat k=\hat k_0$.
+Tập dự đoán là $\hat k$ donor đầu.
 
-Mỗi bước chọn $c$ tối đa $\text{score}_c + 1.5\cdot\frac{\sum_{a\in A_c\setminus E} h_a/\tilde h}{|A_c|}$ ($E$ = allele đã được giải thích, $\tilde h$ = trung vị peak của mẫu; bước đầu không có số hạng sau). Người thứ $\hat k$ bị bỏ nếu phần giải thích thêm của nó $\le t$.
+**Lưu ý về số trong bài:** số đếm và bảng ablation của decode layer tính với $\alpha=0$ (không xếp hạng lại bằng EM).
+Code mặc định chọn $\alpha$ trên validation.
 
-- $\alpha, t, u_{\min}, a, f2_{\min}, b$ đều chọn trên val. "Oracle" = $\hat k$ thay bằng NOC thật. Code: `decode_layer.greedy`, `drop_last`, `fit`, `apply`.
+### G.4 Thứ tự chọn tham số
 
----
+1. $\alpha$: exact set tại $k$ thật trên hỗn hợp validation.
+2. $t$: exact set trên validation, đếm bằng $\sum p$ chưa hiệu chỉnh.
+3. $(u_{\min},a,f_{2,\min},b)$: macro exact set của NoC 2–5 trên validation, lưới
+   $u_{\min}\in\{.05,.075,.1,.15\}$, $a\in\{8,16,32,64\}$, $f_{2,\min}\in\{.1,.3,.5,.9\}$, $b\in\{16,32,64,128\}$.
 
-## I. Chỉ số đánh giá
+## H. Điểm ngoài danh sách (open-set)
 
-**Exact Match theo NOC** (toàn bộ tập donor đúng):
-$$
-\mathrm{EM} = \frac{1}{|S_j|}\sum_{i\in S_j}\mathbf 1\big[\hat y_i = y_i\big],\quad S_j=\{i:\text{NOC}_i=j\}
-$$
+Sáu đặc trưng, mỗi cái lớn hơn khi có người ngoài panel: tỉ phần chiều cao mà đầu quy gán cho vào nền; tỉ phần chiều cao
+ở alen không donor nào trong panel mang; chiều cao alen mà tập đã decode không giải thích được; $\sum_c p_c$; $p$ lớn thứ
+6; $-\log$ của $p$ lớn thứ $k$ (với $k=\mathrm{round}\sum p$).
 
-**Oracle Recall@k** (chỉ số chọn model — macro trên NOC):
 $$
-\mathrm{Rec@}k_i = \frac{|\text{top-}k_i \cap \{c:y_{i,c}=1\}|}{k_i},\quad k_i=\text{NOC}_i
+\text{score}=\sum_{j=1}^{6}\max\!\Big(\frac{x_j-\mu_j}{\sigma_j},\,0\Big),
 $$
-
-- Code: `per_noc_em` `train_set_transformer.py`, `evaluate_oracle_em` `train_set_transformer.py`.
 
----
+$\mu_j,\sigma_j$ trên validation; gắn cờ khi score vượt phân vị 95 của validation. Không dùng mẫu open để học hay chọn.
 
-### Tóm tắt luồng công thức (top-down)
+## I. Luật stutter dùng trong decode (`gen_law.py`)
 
-```
-tokens ─A→ x ─C(set_of_set/ISAB++)→ H ─┐
-donor_geno ─D(CoSA)→ geno_slots ───────┤
-                                       ▼
-                       E: GSANet → MESH(Sinkhorn ×3) → AdaSlot(Gumbel-Sigmoid)
-                                       ▼
-            logits_cls = cls_head(S) + gate_logit ;  logits_attr (per-peak)
-                                       ▼
-  loss = ASL + 0.05·SmoothL1(Σgate) + Kendall(CE_attr)
-                                       ▼
-  decode: phạt + thưởng trên gate → k ; φ-rerank (EM Mx → LOP) → greedy theo chiều cao → luật bỏ
-```
+Chụp lại từ generator của fold: với mỗi offset, $\log(\text{tỉ lệ phát}\times\text{tỉ số})$ theo từng alen mẹ; offset
+theo alen được áp ở thang logit cho tỉ lệ phát; có hệ số tăng ở lượng khuôn thấp. `stutter_of` trả chiều cao stutter kỳ
+vọng từ một vectơ chiều cao alen.

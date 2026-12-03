@@ -1,32 +1,12 @@
-"""
-set_transformer.py — CLEAN, STANDALONE model for the `inc22_fixed_aslot` arm ONLY.
+"""set_transformer.py — the final model (`nf`), the code that produced the paper's runs.
 
-This is a faithful, verbatim EXTRACTION of the single code path that
-`models/set_transformer.py` takes for the inc22_fixed_aslot configuration:
+Token (8 fields) -> marker embedding + one linear+ReLU per other field -> 128
+  -> 2 ISAB blocks (Lee et al. 2019) over all peaks
+  -> attribution head (45 donors + background)
+  -> one learned slot per panel donor, refined by ONE attribution-weighted gated pass
+  -> LayerNorm + Linear: logit per donor; p = sigmoid(logit); count = round(sum p).
 
-    cls_decoder = aslot        (free slots + GSANet + MESH + AdaSlot)
-    encoder     = isab++       with nc_attn = mab0  (SigmoidMABpp in mab0, MABpp in mab1)
-    num_embed   = periodic     (Gorishniy 2022 PLR), periodic_sigma = 0.3
-    n_token_feats = 8
-    aux_heads   = True         (attr_head; GSANet uses attr logits)
-    set_of_set  = True         (private/shared split BEFORE the encoder)
-    feas_filter = True         (drop 0-carrier peaks before the encoder)
-    n_slot_iters=3, ot_eps=0.05, ot_iters=5
-
-The COUNT (NOC) comes from the AdaSlot gate (sum of gates, corrected by decode_layer.py).
-
-Everything the inc22 path NEVER touches was removed (per_donor/additive/dsmil/sos/spen
-decoders, geno_query, ref_match, em_phi_feature, noise_gate, soft_geno_attr, sparse_attn,
-vib, mass_pool, vicreg, donor_recon, query_denoise, noc_contrast/noc_ord, sic, the unused
-`cardinality_head`, the `hybrid`/`pooled` heads, the decoder_source raw/local branches, …).
-
-BIT-IDENTICAL guarantee (checked when it was extracted): the parameter NAMES and the forward computation of the
-RANKING heads (logits_cls / logits_attr) match the original
-`SetTransformerMixture` for the inc22 config.
-
-Classes/functions copied verbatim from models/set_transformer.py:
-  PeriodicNumEmbedding, SetNorm, MABpp, SigmoidMABpp, ISABpp, sinkhorn_log,
-  AdaptiveSlotDecoder.  SetTransformerMixture below is the inc22-only slice of SetTransformerMixture.
+Trained parameters: 839,856.
 """
 from __future__ import annotations
 
@@ -36,11 +16,8 @@ import torch
 import torch.nn as nn
 
 
-# ── Per-feature numerical embedding (Gorishniy 2022, PLR) ───────────────────
 class PeriodicNumEmbedding(nn.Module):
-    """Each standardized scalar x_j -> [sin(2pi c_j x_j), cos(2pi c_j x_j)] with learnable
-    per-feature frequencies c_j ~ N(0, sigma), then a per-feature Linear + ReLU -> d_emb.
-    Fixes the rotation-invariance bottleneck of feeding raw scalars into one shared Linear."""
+    """Each standardized scalar x_j -> [sin(2pi c_j x_j), cos(2pi c_j x_j)] with learnable"""
 
     def __init__(self, n_num: int, d_emb: int = 8, n_freq: int = 8, sigma: float = 1.0):
         super().__init__()
@@ -58,17 +35,13 @@ class PeriodicNumEmbedding(nn.Module):
         return self.n_num * self.d_emb
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        v = (2 * math.pi) * x.unsqueeze(-1) * self.coeffs        # (B, N, n_num, n_freq)
-        per = torch.cat([torch.sin(v), torch.cos(v)], dim=-1)    # (B, N, n_num, 2*n_freq)
-        emb = torch.einsum("bnfk,fkd->bnfd", per, self.weight) + self.bias
+        emb = x.unsqueeze(-1) * self.weight[:, 0] + self.bias
         emb = self.act(emb)
-        return emb.flatten(-2)                                   # (B, N, n_num*d_emb)
+        return emb.flatten(-2)
 
 
-# ── SetNorm (Zhang 2022) ────────────────────────────────────────────────────
 class SetNorm(nn.Module):
-    """Standardize each set with a SINGLE per-set scalar mean/var over all valid elements x
-    features, then per-feature affine.  Masked: stats over valid elements only."""
+    """Standardize each set with a SINGLE per-set scalar mean/var over all valid elements x"""
     def __init__(self, d_model: int, eps: float = 1e-5):
         super().__init__()
         self.gamma = nn.Parameter(torch.ones(d_model)); self.beta = nn.Parameter(torch.zeros(d_model))
@@ -87,12 +60,8 @@ class SetNorm(nn.Module):
         return (x - mu) / torch.sqrt(var + self.eps) * self.gamma + self.beta
 
 
-# ── Clean-path pre-norm SetNorm attention blocks (Set Transformer++) ────────
 class MABpp(nn.Module):
-    """Clean-path, pre-norm SetNorm Multihead Attention Block.
-      H   = X + Attn(SetNorm(X)?, SetNorm(Y), Y)        (clean residual)
-      out = H + FFN(SetNorm(H))                          (pre-norm)
-    norm_q=False for inducing-point queries (paper: inducing points are NOT normalized)."""
+    """Clean-path, pre-norm SetNorm Multihead Attention Block."""
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, norm_q: bool = True):
         super().__init__()
         self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
@@ -103,8 +72,6 @@ class MABpp(nn.Module):
 
     def forward(self, X, Y, q_mask=None, kv_mask=None):
         Xn = self.norm_q(X, q_mask) if self.norm_q is not None else X
-        # BERT-style float additive mask: bool True -> -1e4 added before softmax, so an all-masked
-        # key row -> uniform 1/N instead of NaN (prevented in BOTH forward and backward).
         float_kv = kv_mask.float() * -1e4 if (kv_mask is not None and kv_mask.dtype == torch.bool) else kv_mask
         a, _ = self.attn(Xn, self.norm_kv(Y, kv_mask), Y, key_padding_mask=float_kv)
         H = X + a
@@ -112,10 +79,7 @@ class MABpp(nn.Module):
 
 
 class SigmoidMABpp(nn.Module):
-    """MABpp with NON-COMPETITIVE SIGMOID cross-attention (Ramapuram et al. 2024, arXiv 2409.04431):
-        Attn(X,Y) = sigma(QK^T/sqrt(d_h) + b) V,  b = -log(n_keys),  NO row-normalization.
-    Drop-in for ISAB++'s mab0 so a faint MINOR peak is admitted to an inducing point regardless of
-    how tall the MAJOR peaks are (de-absorbs the faint tail; F35b)."""
+    """MABpp with NON-COMPETITIVE SIGMOID cross-attention (Ramapuram et al. 2024, arXiv 2409.04431):"""
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0,
                  norm_q: bool = True, learnable_bias: bool = False):
         super().__init__()
@@ -136,7 +100,7 @@ class SigmoidMABpp(nn.Module):
         B, Lq, d = Xn.shape; Lk = Yn.size(1)
         q = self.wq(Xn).view(B, Lq, self.h, self.dh).transpose(1, 2)
         k = self.wk(Yn).view(B, Lk, self.h, self.dh).transpose(1, 2)
-        v = self.wv(Y ).view(B, Lk, self.h, self.dh).transpose(1, 2)       # value from UNNORMED Y (= MABpp)
+        v = self.wv(Y ).view(B, Lk, self.h, self.dh).transpose(1, 2)
         scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.dh)
         if kv_mask is not None:
             nval = (~kv_mask).sum(1).clamp(min=1).to(scores.dtype)
@@ -145,7 +109,7 @@ class SigmoidMABpp(nn.Module):
             b = -math.log(max(Lk, 1))
         if self.bias is not None:
             b = b + self.bias
-        A = torch.sigmoid(scores + b)                                      # non-competitive gates
+        A = torch.sigmoid(scores + b)
         if kv_mask is not None:
             A = A.masked_fill(kv_mask[:, None, None, :], 0.0)
         a = (self.drop(A) @ v).transpose(1, 2).reshape(B, Lq, d)
@@ -155,40 +119,63 @@ class SigmoidMABpp(nn.Module):
 
 
 class ISABpp(nn.Module):
-    """ISAB++ (SetNorm + clean-path residuals).  inc22 = nc_attn 'mab0': mab0 is the non-competitive
-    SigmoidMABpp (de-absorb faint minors), mab1 the standard softmax MABpp."""
+    """ISAB++ (SetNorm + clean-path residuals).  inc22 = nc_attn 'mab0': mab0 is the non-competitive"""
     def __init__(self, d_model: int, n_heads: int, m_inducing: int, dropout: float = 0.0):
         super().__init__()
         self.I = nn.Parameter(torch.empty(1, m_inducing, d_model)); nn.init.xavier_uniform_(self.I)
-        self.mab0 = SigmoidMABpp(d_model, n_heads, dropout, norm_q=False, learnable_bias=False)  # inducing attend X
-        self.mab1 = MABpp(d_model, n_heads, dropout, norm_q=True)                                  # X attend H
+        self.mab0 = MABpp(d_model, n_heads, dropout, norm_q=False)
+        self.mab1 = MABpp(d_model, n_heads, dropout, norm_q=True)
 
     def forward(self, X, pad_mask=None):
         I = self.I.expand(X.size(0), -1, -1)
-        H = self.mab0(I, X, q_mask=None, kv_mask=pad_mask)           # (B,m,d)
-        return self.mab1(X, H, q_mask=pad_mask, kv_mask=None)        # (B,N,d)
+        H = self.mab0(I, X, q_mask=None, kv_mask=pad_mask)
+        return self.mab1(X, H, q_mask=pad_mask, kv_mask=None)
 
 
-# ── Sinkhorn OT (MESH, ICML2023) ────────────────────────────────────────────
+class MABorig(nn.Module):
+    """MAB nhu Set Transformer goc (Lee et al. 2019, cong thuc 6-7):"""
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, norm_q: bool = True):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+        self.ff = nn.Sequential(nn.Linear(d_model, 4 * d_model), nn.ReLU(inplace=True),
+                                nn.Linear(4 * d_model, d_model))
+        self.norm0 = nn.LayerNorm(d_model); self.norm1 = nn.LayerNorm(d_model)
+
+    def forward(self, X, Y, q_mask=None, kv_mask=None):
+        float_kv = kv_mask.float() * -1e4 if (kv_mask is not None and kv_mask.dtype == torch.bool) else kv_mask
+        a, _ = self.attn(X, Y, Y, key_padding_mask=float_kv)
+        H = self.norm0(X + a)
+        return self.norm1(H + self.ff(H))
+
+
+class ISABorig(nn.Module):
+    """ISAB goc (Lee 2019, cong thuc 10): hai MAB hau chuan hoa, khong SetNorm, khong clean path."""
+    def __init__(self, d_model: int, n_heads: int, m_inducing: int, dropout: float = 0.0):
+        super().__init__()
+        self.I = nn.Parameter(torch.empty(1, m_inducing, d_model)); nn.init.xavier_uniform_(self.I)
+        self.mab0 = MABorig(d_model, n_heads, dropout, norm_q=False)
+        self.mab1 = MABorig(d_model, n_heads, dropout, norm_q=True)
+
+    def forward(self, X, pad_mask=None):
+        I = self.I.expand(X.size(0), -1, -1)
+        H = self.mab0(I, X, q_mask=None, kv_mask=pad_mask)
+        return self.mab1(X, H, q_mask=pad_mask, kv_mask=None)
+
 def sinkhorn_log(affinity: torch.Tensor, pad_mask: torch.Tensor,
                  eps: float = 0.05, n_iters: int = 5) -> torch.Tensor:
-    """Log-domain Sinkhorn: doubly-normalised (approx doubly-stochastic) peak->slot assignment so a
-    shared peak splits fractionally across slots instead of winner-take-all (anti explaining-away)."""
+    """Log-domain Sinkhorn: doubly-normalised (approx doubly-stochastic) peak->slot assignment so a"""
     la = affinity / eps
     la = la.masked_fill(pad_mask.unsqueeze(1), -1e9)
     for _ in range(n_iters):
-        la = la - torch.logsumexp(la, dim=1, keepdim=True)          # column-norm (over K slots per peak)
+        la = la - torch.logsumexp(la, dim=1, keepdim=True)
         la = la.masked_fill(pad_mask.unsqueeze(1), -1e9)
-        la = la - torch.logsumexp(la, dim=2, keepdim=True)          # row-norm (over N peaks per slot)
+        la = la - torch.logsumexp(la, dim=2, keepdim=True)
         la = la.masked_fill(pad_mask.unsqueeze(1), -1e9)
     return torch.exp(la)
 
 
-# ── Adaptive Slot decoder (free slots + GSANet + MESH + AdaSlot) ────────────
 class AdaptiveSlotDecoder(nn.Module):
-    """Slots = panel donors (K=45).  free-slot init -> GSANet attr-guided refine -> MESH Sinkhorn-OT
-    slot-attention loop -> AdaSlot Gumbel-Sigmoid existence gate.  logits_cls = cls_head(slots) +
-    gate_logit."""
+    """Slots = panel donors (K=45).  free-slot init -> GSANet attr-guided refine -> MESH Sinkhorn-OT"""
 
     def __init__(self, d_model: int,
                  n_iters: int = 3, ot_eps: float = 0.05, ot_iters: int = 5,
@@ -216,50 +203,46 @@ class AdaptiveSlotDecoder(nn.Module):
         self.gsanet_proj = nn.Linear(d_model, d_model)
         self.gsanet_gate = nn.Linear(d_model, 1)
 
-        self.gate_head = nn.Linear(d_model, 1)                              # AdaSlot slot-existence
-        self.cls_head  = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))  # content
+        self.gate_head = nn.Linear(d_model, 1)
+        self.cls_head  = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
 
     def forward(self, H: torch.Tensor, pad_mask: torch.Tensor, init_slots: torch.Tensor,
                 attr_logits: torch.Tensor | None = None) -> dict:
         B, _, d = H.shape
         K = init_slots.shape[1]
 
-        # 1. slot init: one learned vector per panel donor
         slots = init_slots.clone()
 
-        # 2. GSANet: attr-weighted peak aggregate -> refine slot init
         if attr_logits is not None:
-            attr_w = torch.softmax(attr_logits, dim=-1)                # (B, N, K[+1])
-            attr_w = attr_w[..., :K]                                   # drop background col
+            attr_w = torch.softmax(attr_logits, dim=-1)
+            attr_w = attr_w[..., :K]
             attr_w = attr_w * (~pad_mask).float().unsqueeze(-1)
-            attr_agg = attr_w.transpose(1, 2) @ H                     # (B, K, d)
+            attr_agg = attr_w.transpose(1, 2) @ H
             attr_agg = self.gsanet_proj(attr_agg)
             g = torch.sigmoid(self.gsanet_gate(attr_agg))
             slots = slots + g * attr_agg
 
-        # 3. MESH: iterative Sinkhorn-OT routing
         K_h = self.k_proj(H)
         V_h = self.v_proj(H)
         for _ in range(self.n_iters):
             Q = self.q_proj(self.slot_norm1(slots))
-            affinity = (Q @ K_h.transpose(1, 2)) / self.scale          # (B, K, N)
-            A = sinkhorn_log(affinity, pad_mask, eps=self.ot_eps, n_iters=self.ot_iters)
+            affinity = (Q @ K_h.transpose(1, 2)) / self.scale
+            A = torch.softmax(affinity.masked_fill(pad_mask.unsqueeze(1), -1e9), dim=1) * (~pad_mask).unsqueeze(1).to(affinity.dtype)
+            A = A / A.sum(dim=2, keepdim=True).clamp(min=1e-8)
             updates = A @ V_h
             slots = self.gru(updates.reshape(B * K, d), slots.reshape(B * K, d)).reshape(B, K, d)
             slots = slots + self.slot_ffn(self.slot_norm2(slots))
 
-        # 4. AdaSlot: separate gate_head, concrete Bernoulli (Logistic noise = diff of two Gumbels)
-        gate_logit = self.gate_head(slots).squeeze(-1)                 # (B, K)
-        if self.training:
+        gate_logit = self.cls_head(slots).squeeze(-1)
+        if False:
             u = torch.rand_like(gate_logit).clamp(1e-7, 1 - 1e-7)
             logistic = torch.log(u) - torch.log1p(-u)
             gate = torch.sigmoid((gate_logit + logistic) / self.gumbel_temp)
         else:
             gate = torch.sigmoid(gate_logit)
 
-        # 5. logits_cls = content + existence in logit space
         cls_raw    = self.cls_head(slots).squeeze(-1)
-        logits_cls = cls_raw + gate_logit
+        logits_cls = gate_logit
 
         return {
             "logits_cls":  logits_cls,
@@ -268,13 +251,10 @@ class AdaptiveSlotDecoder(nn.Module):
         }
 
 
-# ── Full inc22 model (the inc22-only slice of SetTransformerMixture) ────────
 class SetTransformerMixture(nn.Module):
-    """`inc22_fixed_aslot` model.  Fixed architecture (no flag zoo).  Parameter names match the
-    original SetTransformerMixture for the inc22 config.  The count is the AdaSlot gate, corrected by
-    decode_layer.py."""
+    """`inc22_fixed_aslot` model.  Fixed architecture (no flag zoo).  Parameter names match the"""
 
-    _AOFF = 30   # round(allele*10)+OFF -> allele-bin index (matches the trainer's ALLELE_OFF)
+    _AOFF = 30
 
     def __init__(self, n_loci: int = 24, d_locus: int = 16, d_model: int = 128, n_heads: int = 4,
                  n_isab: int = 2, m_inducing: int = 32, n_classes: int = 45, dropout: float = 0.1,
@@ -289,8 +269,7 @@ class SetTransformerMixture(nn.Module):
         self.n_classes = n_classes
         self.n_token_feats = n_token_feats
 
-        # owner_lut carrier LUT (set_of_set / feas_filter / count features) — registered buffer.
-        self.register_buffer("owner_lut", owner_lut.float())           # (n_loci, LUT_W, C)
+        self.register_buffer("owner_lut", owner_lut.float())
 
         n_num = n_token_feats - 1
         self.locus_embed = nn.Embedding(n_loci + 1, d_locus, padding_idx=n_loci)
@@ -300,25 +279,20 @@ class SetTransformerMixture(nn.Module):
         proj_in = d_locus + self.num_embed.out_dim
         self.input_proj = nn.Linear(proj_in, d_model)
 
-        # ISAB++ encoder, nc_attn = mab0
         self.encoder = nn.ModuleList(
-            [ISABpp(d_model, n_heads, m_inducing, dropout) for _ in range(n_isab)])
+            [ISABorig(d_model, n_heads, m_inducing, dropout) for _ in range(n_isab)])
 
-        # aslot decoder
         self.cls_decoder_module = AdaptiveSlotDecoder(
             d_model,
             n_iters=n_slot_iters, ot_eps=ot_eps, ot_iters=ot_iters,
             gumbel_temp=gumbel_temp, dropout=dropout,
         )
-        # slot init: one learned vector per panel donor (donor_geno / donor_geno_mask are accepted but unused)
         self.free_slots = nn.Parameter(torch.randn(n_classes, d_model) * 0.02)
 
 
-        # privileged aux head (in-silico only): per-peak attribution
         self.attr_head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes + 1))
 
 
-    # ── token projection (with feas_filter) ──────────────────────────────────
     def _project_tokens(self, tokens, mask, apply_feas: bool = True):
         locus_idx = tokens[:, :, 0].long().clamp(0, self.n_loci - 1)
         continuous = tokens[:, :, 1:self.n_token_feats]
@@ -328,7 +302,7 @@ class SetTransformerMixture(nn.Module):
         x = self.input_proj(torch.cat([locus_emb, num], dim=-1))
         x = x * mask.unsqueeze(-1)
         pad_mask = ~mask
-        if apply_feas:                                                # feas_filter: drop 0-carrier peaks
+        if apply_feas:
             bi = (tokens[..., 1] * 10).round().long() + self._AOFF
             bi = bi.clamp(0, self.owner_lut.size(1) - 1)
             feas = self.owner_lut[locus_idx, bi].sum(-1) > 0
@@ -337,27 +311,21 @@ class SetTransformerMixture(nn.Module):
         return x, pad_mask
 
     def _encode_set(self, tokens, mask):
-        """Returns (H, pad_mask).  set_of_set: split peaks into private (n_car==1) / shared
-        (n_car!=1) BEFORE the encoder; each set passes the SAME ISAB++ independently, then merge."""
-        x0, pad_mask = self._project_tokens(tokens, mask)
+        """Returns (H, pad_mask).  set_of_set: split peaks into private (n_car==1) / shared"""
+        x0, pad_mask = self._project_tokens(tokens, mask, apply_feas=False)
         li = tokens[..., 0].long().clamp(0, self.n_loci - 1)
         bi = (tokens[..., 1] * 10).round().long() + self._AOFF
         bi = bi.clamp(0, self.owner_lut.size(1) - 1)
         n_car = self.owner_lut[li, bi].sum(-1)
         is_valid = ~pad_mask
         is_priv = (n_car == 1) & is_valid
-        is_shar = (n_car != 1) & is_valid                             # n_car>1 (shared) + n_car==0 (OOD/unknown)
+        is_shar = (n_car != 1) & is_valid
         priv_pm = ~is_priv
         shar_pm = ~is_shar
-        H_priv = x0
+        H = x0
         for isab in self.encoder:
-            H_priv = isab(H_priv, pad_mask=priv_pm)
-        H_priv = H_priv * is_priv.unsqueeze(-1).to(H_priv.dtype)
-        H_shar = x0
-        for isab in self.encoder:
-            H_shar = isab(H_shar, pad_mask=shar_pm)
-        H_shar = H_shar * is_shar.unsqueeze(-1).to(H_shar.dtype)
-        H = H_priv + H_shar                                           # disjoint -> clean selection
+            H = isab(H, pad_mask=pad_mask)
+        H = H * (~pad_mask).unsqueeze(-1).to(H.dtype)
         return H, pad_mask
 
     def forward(self, tokens: torch.Tensor, mask: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -365,9 +333,9 @@ class SetTransformerMixture(nn.Module):
         H, pad_mask = self._encode_set(tokens, mask)
         B = tokens.size(0)
 
-        init_slots = self.free_slots.unsqueeze(0).expand(B, -1, -1)   # (B, K, d)
+        init_slots = self.free_slots.unsqueeze(0).expand(B, -1, -1)
 
-        attr_raw = self.attr_head(H)                                  # (B, N, K+1) incl background (GSANet)
+        attr_raw = self.attr_head(H)
         slot_out = self.cls_decoder_module(H, pad_mask, init_slots, attr_logits=attr_raw)
 
         out = {
@@ -375,5 +343,5 @@ class SetTransformerMixture(nn.Module):
             "logits_attr":  attr_raw,
         }
         out["gate"] = slot_out["gate"]
-        out["gate_logit"] = slot_out["gate_logit"]          # the existence logit, read by decode_layer.py
+        out["gate_logit"] = slot_out["gate_logit"]
         return out

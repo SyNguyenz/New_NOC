@@ -1,26 +1,11 @@
-"""
-train_set_transformer.py — trainer + test-time decode for the set-transformer contributor model.
+"""train_set_transformer.py — training and evaluation of the final model (`nf`).
 
-  * model  = SetTransformerMixture (free slots+GSANet+MESH+AdaSlot, isab++/nc_mab0, periodic embed, aux heads,
-             set_of_set, feas_filter). See models/set_transformer.py.
-  * loss   = ASL(gamma_neg=4) on logits_cls
-             + 0.05 * SmoothL1(sum gate, NOC)                   (the live AdaSlot slots ARE the count)
-             + Kendall( soft_attr_label CE )                    (aux_heads, soft_attr_label)
-  * train aug = mask_peaks 0.15 on shared peaks (private peaks are never masked)
-  * selection = macro-over-NOC oracle Recall@k on the val split. No early stopping;
-                best_model.pt = best DEV epoch, last_model.pt = final epoch.
-
-Training sees the CLOSED set only (panel donors); the open split (samples with a donor outside the panel) is test.
-
-DECODE (decode_layer.py, every parameter chosen on val, no real mixture label is read):
-  penalty + bonus on the gate -> k = round(sum corrected gate); order = set-conditional greedy on the
-  phi-reranked logits; the k-th pick is dropped when it explains almost nothing new; open score from how well the
-  decoded set fits the panel, flagged above the 95th percentile of val.
-
-Run (STR_DATA_DIR = an enriched data dir with gen_law.npy):
-    STR_DATA_DIR=<data_dir> python train_set_transformer.py --seed 42 --out_subdir <name>
-Fine-tune:  STR_INIT_FROM=<ckpt> STR_EPOCHS=3 STR_LR=1e-4 ...      Evaluate only:  STR_EVAL_ONLY=1 STR_INIT_FROM=<ckpt>
-Writes results/<out_subdir>_seed<seed>/{best_model.pt, last_model.pt, metrics.json, y_test_pred.npy, y_test_true.npy}.
+  * loss      = BCE on the 45 donor logits + per-peak attribution cross-entropy, equal weight
+                (no count term: w_gate = 0; no Kendall weighting)
+  * masking   = 15% of shared peaks dropped in training (private peaks never)
+  * optimiser = AdamW 6e-4, weight decay 1e-4, batch 256, 150 epochs
+  * selection = macro-over-NoC Recall@k (true k) on validation
+  * decode    = decode_layer.py, every parameter chosen on validation
 """
 from __future__ import annotations
 
@@ -44,15 +29,11 @@ from models.set_transformer import SetTransformerMixture
 import decode_layer as DL
 import gen_law as gl
 
-# Data dir (the orchestrator sets STR_DATA_DIR to the enriched data_w).
 DATA_DIR = Path(os.environ.get("STR_DATA_DIR", str(ROOT / "data_insilico_w")))
 
 
 def _pick_device() -> torch.device:
-    """CUDA (Kaggle/Colab) -> MPS (Apple Silicon) -> CPU. Override with STR_DEVICE=cpu|mps|cuda.
-
-    CUDA stays first so an existing GPU run is unchanged; MPS lets the same code train on a Mac.
-    """
+    """CUDA (Kaggle/Colab) -> MPS (Apple Silicon) -> CPU. Override with STR_DEVICE=cpu|mps|cuda."""
     forced = os.environ.get("STR_DEVICE", "").strip().lower()
     if forced:
         return torch.device(forced)
@@ -67,29 +48,22 @@ DEVICE = _pick_device()
 ALLELE_OFF = 30
 LUT_W = 1024
 
-# ── Fixed configuration ──
 CFG = {
     "n_loci": 24, "d_locus": 16, "d_model": 128, "n_heads": 4, "n_isab": 2, "m_inducing": 32,
     "n_classes": 45, "dropout": 0.1,
-    "lr": 6e-4, "weight_decay": 1e-4, "batch_size": 256, "epochs": 150,   # no early stopping
+    "lr": 6e-4, "weight_decay": 1e-4, "batch_size": 256, "epochs": 150,
     "n_token_feats": 8, "periodic_sigma": 0.3, "n_freq": 8, "d_num_emb": 8,
     "mask_peaks": 0.15, "mask_peaks_min": 8,
-    "n_slot_iters": 3, "ot_eps": 0.05, "ot_iters": 5, "gumbel_temp": 1.0,
+    "n_slot_iters": 0, "ot_eps": 0.05, "ot_iters": 5, "gumbel_temp": 1.0,
     "asl_gamma_neg": 4.0, "asl_gamma_pos": 0.0, "asl_clip": 0.05,
-    "w_gate": 0.05,            # weight on SmoothL1(sum gate, NOC)
+    "w_gate": 0.0,
 }
-# Warm start + schedule overrides, for finetuning an existing checkpoint on a new data mix without
-# forking the loss. STR_INIT_FROM loads weights AFTER feat_mean/feat_std are recomputed, so the
-# checkpoint's own normalisation is what survives — a finetune must keep the statistics it was
-# trained under. Unset = train from scratch, i.e. the shipped behaviour is unchanged.
 INIT_FROM = os.environ.get("STR_INIT_FROM", "").strip()
-# STR_EVAL_ONLY=1: no training - load STR_INIT_FROM and run the test-time decode/eval exactly as after training.
 EVAL_ONLY = os.environ.get("STR_EVAL_ONLY", "0") == "1"
-if (DATA_DIR / "meta_set.json").exists():                    # the kit decides how many loci there are
+if (DATA_DIR / "meta_set.json").exists():
     CFG["n_loci"] = len(json.load(open(DATA_DIR / "meta_set.json"))["loci"])
 CFG["epochs"] = int(os.environ.get("STR_EPOCHS", CFG["epochs"]))
 CFG["lr"] = float(os.environ.get("STR_LR", CFG["lr"]))
-# STR_BATCH: 256 is the trained recipe; a 4 GB card needs 128 (256 spills out of VRAM at MAX_SEQ 224).
 CFG["batch_size"] = int(os.environ.get("STR_BATCH", CFG["batch_size"]))
 def set_seed(seed: int) -> torch.Generator:
     import random
@@ -102,7 +76,6 @@ def set_seed(seed: int) -> torch.Generator:
     return g
 
 
-# ── Loss / decode helpers (verbatim from train_set_transformer.py) ──────────
 class AsymmetricLoss(nn.Module):
     """Asymmetric Loss (Ben-Baruch 2020): down-weight easy negatives, focus hard positives."""
     def __init__(self, gamma_neg=4.0, gamma_pos=0.0, clip=0.05, eps=1e-8):
@@ -135,7 +108,6 @@ def per_noc_em(y_true, y_pred, noc):
     return [e.mean()] + [e[noc == j].mean() if (noc == j).sum() else float("nan") for j in range(1, 6)]
 
 
-# ── Datasets ─────────────────────────────────────────────────────────────────
 class ClosedSetDataset(Dataset):
     def __init__(self, split: str):
         self.tokens = torch.from_numpy(np.load(DATA_DIR / f"tokens8_{split}.npy").astype(np.float32))
@@ -147,11 +119,10 @@ class ClosedSetDataset(Dataset):
         if ap.exists() and pp.exists():
             self.attr = torch.from_numpy(np.load(ap).astype(np.int64))
             self.phi  = torch.from_numpy(np.load(pp).astype(np.float32))
-        else:                                                  # real splits without provenance -> sentinels
+        else:
             self.attr = torch.full((N, S), -1, dtype=torch.int64)
             self.phi  = torch.zeros((N, 45), dtype=torch.float32)
 
-        # the generator's TRUE per-peak split, when the set carries it (in-silico rows only)
         fp = DATA_DIR / f"attrfrac_{split}.npy"; cp = DATA_DIR / f"attrcol_{split}.npy"
         if fp.exists() and cp.exists():
             self.frac = torch.from_numpy(np.load(fp).astype(np.float32))
@@ -179,7 +150,6 @@ class OpenSetDataset(Dataset):
         return self.tokens[i], self.mask[i]
 
 
-# ── Selection-metric eval (verbatim) ─────────────────────────────────────────
 @torch.no_grad()
 def evaluate_closed(model, loader, threshold=0.5):
     model.eval(); all_true, all_pred = [], []
@@ -207,7 +177,6 @@ def evaluate_oracle_em(model, loader):
     return float(em.mean()), float(np.mean(strata))
 
 
-# ── owner_lut / cn_lut (carrier + copy-number LUTs from reference genotypes) ──
 def build_luts(donor_geno, donor_geno_mask, n_cls):
     gg = donor_geno; gm = donor_geno_mask.bool()
     owner = torch.zeros(CFG["n_loci"], LUT_W, n_cls)
@@ -218,7 +187,7 @@ def build_luts(donor_geno, donor_geno_mask, n_cls):
                 li = int(gg[c, j, 0]); ab = int(round(float(gg[c, j, 1]) * 10)) + ALLELE_OFF
                 if 0 <= li < CFG["n_loci"] and 0 <= ab < LUT_W:
                     owner[li, ab, c] = 1.0
-                    cn[li, ab, c] += 1.0                       # accumulate: 2 for homozygous
+                    cn[li, ab, c] += 1.0
     return owner, cn
 
 
@@ -238,7 +207,6 @@ def train(seed: int, out_subdir: str):
     sel_loader = val_loader
     print(f"selection set = val ({len(val_ds)} samples: real NOC1 + combo-disjoint in-silico mixtures)")
 
-    # reference genotypes + carrier/copy-number LUTs
     gp = DATA_DIR / "donor_geno.npy"
     if not gp.exists():
         gp = ROOT / "data" / "donor_geno.npy"
@@ -256,7 +224,6 @@ def train(seed: int, out_subdir: str):
         ot_iters=cfg["ot_iters"], gumbel_temp=cfg["gumbel_temp"],
         donor_geno=donor_geno, donor_geno_mask=donor_geno_mask, owner_lut=owner_lut,
     ).to(DEVICE)
-    # per-feature standardization from train valid peaks (enriched tokens)
     _tk = train_ds.tokens.numpy(); _mk = train_ds.mask.numpy().astype(bool)
     _num = _tk[:, :, 1:cfg["n_token_feats"]][_mk]
     model.feat_mean.copy_(torch.tensor(_num.mean(0), dtype=torch.float32, device=DEVICE))
@@ -266,10 +233,8 @@ def train(seed: int, out_subdir: str):
         model.load_state_dict(torch.load(INIT_FROM, map_location=DEVICE, weights_only=True), strict=False)
         print(f"warm start <- {INIT_FROM}")
 
-    # ── Loss objects + weights ────────────────────────────────────────────────
-    bce_cls = AsymmetricLoss(gamma_neg=cfg["asl_gamma_neg"], gamma_pos=cfg["asl_gamma_pos"], clip=cfg["asl_clip"])
+    bce_cls = lambda logits, targets: F.binary_cross_entropy_with_logits(logits, targets.float())
     w_gate = float(cfg["w_gate"])
-    # Kendall homoscedastic-uncertainty weights for the privileged aux losses
     log_var_attr = torch.zeros((), device=DEVICE, requires_grad=True)
 
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
@@ -287,7 +252,7 @@ def train(seed: int, out_subdir: str):
 
     best_sel, best_epoch = 0.0, 0
     epochs = cfg["epochs"]; history = []
-    if EVAL_ONLY:                                                  # see EVAL_ONLY
+    if EVAL_ONLY:
         assert INIT_FROM, "STR_EVAL_ONLY needs STR_INIT_FROM"
         epochs = 0
         torch.save(model.state_dict(), results_dir / "best_model.pt")
@@ -303,8 +268,6 @@ def train(seed: int, out_subdir: str):
             y, noc = y.to(DEVICE), noc.to(DEVICE); attr = attr.to(DEVICE); phi = phi.to(DEVICE)
             frac = frac.to(DEVICE); fcol = fcol.to(DEVICE)
 
-            # mask_peaks: drop a fraction of the SHARED peaks, keeping >= mask_min so NOC stays identifiable.
-            # A private peak (carried by exactly one donor) is never dropped: it is what identifies that donor.
             if mask_peaks_p > 0.0:
                 mb = mask.bool()
                 r = torch.rand_like(mb, dtype=torch.float)
@@ -318,42 +281,35 @@ def train(seed: int, out_subdir: str):
             loss_cls = bce_cls(out["logits_cls"], y)
 
             loss = loss_cls
-            # tier B: the number of live AdaSlot slots IS the count. Unlike every other count path
-            # here, `gate` is NOT detached — this term reaches the encoder through gate_logit.
             if w_gate > 0:
                 loss = loss + w_gate * F.smooth_l1_loss(
                     out["gate"].sum(1), noc.clamp(1, 5).to(out["gate"].dtype))
 
-            # privileged aux: soft_attr_label CE (EuroForMix phi*CN soft labels), Kendall-weighted
             loss_attr_v = 0.0
             if (attr >= 0).any():
                 la = out["logits_attr"]
                 li_ = tokens[..., 0].long().clamp(0, CFG["n_loci"] - 1)
                 bi_ = (tokens[..., 1] * 10).round().long() + ALLELE_OFF
                 bi_ = bi_.clamp(0, cn_lut.size(1) - 1)
-                cn_ = cn_lut[li_, bi_]                                    # (B, N, C)
+                cn_ = cn_lut[li_, bi_]
                 phi_cn_ = phi.unsqueeze(1) * cn_
                 tot_ = phi_cn_.sum(-1, keepdim=True)
                 feas_ = (tot_.squeeze(-1) > 1e-9) & mask.bool() & (attr >= 0)
                 norm_ = phi_cn_ / tot_.clamp(min=1e-9)
                 bg_ = (~feas_ & mask.bool()).unsqueeze(-1).float()
                 soft_y_ = torch.cat([norm_ * feas_.unsqueeze(-1).float(), bg_], dim=-1)
-                # WHERE THE GENERATOR KNOWS, USE WHAT IT KNOWS. The line above rebuilds the split from phi x copy
-                # number, which is a model of the split, not the split: it cannot tell that a faint contributor put
-                # 12% into this peak and nothing into that one. The generator computed the real thing and it is now
-                # kept (attrfrac_*), so those rows are supervised on it and only the real single sources fall back.
                 have_ = (fcol >= 0).any(1)
                 if have_.any():
                     tgt = torch.zeros_like(soft_y_)
                     ix = fcol.clamp(min=0).unsqueeze(1).expand(-1, frac.size(1), -1)
                     tgt.scatter_(2, ix, frac * (fcol >= 0).unsqueeze(1).float())
-                    tgt[..., -1] = (1.0 - tgt[..., :-1].sum(-1)).clamp(min=0.0)   # the rest is artefact/noise
+                    tgt[..., -1] = (1.0 - tgt[..., :-1].sum(-1)).clamp(min=0.0)
                     soft_y_ = torch.where(have_.view(-1, 1, 1), tgt, soft_y_)
                 log_p_ = F.log_softmax(la, dim=-1)
                 raw_l_ = -(soft_y_ * log_p_).sum(-1)
                 vm_ = mask.bool().float()
                 loss_attr = (raw_l_ * vm_).sum() / vm_.sum().clamp(min=1)
-                loss = loss + torch.exp(-log_var_attr) * loss_attr + log_var_attr
+                loss = loss + loss_attr
                 loss_attr_v = loss_attr.item()
 
             optimizer.zero_grad()
@@ -370,6 +326,8 @@ def train(seed: int, out_subdir: str):
         val_em, val_macrec = evaluate_oracle_em(model, sel_loader)
         sel_score = val_macrec
         scheduler.step(sel_score)
+        if epoch >= 30 and val_f1 < 0.05 and val_macrec < 0.2:
+            print(f"COLLAPSED at epoch {epoch}: stop", flush=True); break
         history.append({"epoch": epoch, "loss": round(epoch_loss, 4), "val_macro_f1": round(val_f1, 4),
                         "val_oracle_em": round(val_em, 4), "val_macro_recall": round(val_macrec, 4)})
         if epoch % 10 == 0 or epoch == 1:
@@ -378,16 +336,12 @@ def train(seed: int, out_subdir: str):
                   f"| DEV macrec={val_macrec:.4f} em={val_em:.4f} f1={val_f1:.4f} "
                   + f"| lr={optimizer.param_groups[0]['lr']:.1e}")
 
-        # NO early stopping: the selection metric saturates and a patience counter stops on noise.
-        # Always run the full `epochs`. `best_model.pt` = best val epoch, `last_model.pt` =
-        # final epoch, so both can be evaluated.
         if sel_score > best_sel:
             best_sel, best_epoch = sel_score, epoch
             torch.save(model.state_dict(), results_dir / "best_model.pt")
         torch.save(model.state_dict(), results_dir / "last_model.pt")
     print(f"Training done in {time.time()-t0:.1f}s")
 
-    # ── Test eval: the decode layer (decode_layer.py), every parameter chosen on val ─────────
     model.load_state_dict(torch.load(results_dir / "best_model.pt", weights_only=True))
     model.eval()
     dg = donor_geno.cpu().numpy(); dgm = donor_geno_mask.cpu().numpy().astype(bool)
@@ -420,11 +374,9 @@ def train(seed: int, out_subdir: str):
     print(f"  macro NOC2-5: ID {macro(em_post):.4f}  count {macro(noc_per):.4f}   "
           f"under {int(((k_te < noc_te) & mix_).sum())} / over {int(((k_te > noc_te) & mix_).sum())}")
 
-    # ── full precision / recall / F1 (per class, macro = unweighted mean over classes, micro = pooled) ──
     rep_count = DL.multiclass_report(noc_te, np.clip(k_te, 1, 5), [1, 2, 3, 4, 5])
     rep_id = {"all": DL.multilabel_report(y_te_true, y_te_pred), "mixtures": DL.multilabel_report(y_te_true[mix_], y_te_pred[mix_])}
 
-    # ── open set: samples with a donor outside the panel, never trained on. Closed test = 0, open = 1. ──
     dcfg = DL.fit_open(dev, dcfg)
     sc_te, fl_te = DL.open_score(te, dcfg, k_te)
     op = DL.Split(model, open_ds.tokens.numpy(), open_ds.mask.numpy(), None, None, dg, dgm, law, DEVICE)
